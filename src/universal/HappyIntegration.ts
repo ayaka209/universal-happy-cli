@@ -6,11 +6,17 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
 import { logger } from '@/ui/logger';
 import { readDaemonState, readCredentials } from '@/persistence';
 import { ApiClient } from '@/api/api';
+import { ApiSessionClient } from '@/api/apiSession';
+import { configuration } from '@/configuration';
+import { projectPath } from '@/projectPath';
 import type { Session, TerminalOutput } from './types.js';
 import type { Metadata } from '@/api/types';
+import type { RawJSONLines } from '@/claude/types';
 
 export interface HappySession {
   sessionId: string;
@@ -22,6 +28,7 @@ export interface HappySession {
   status: 'idle' | 'running' | 'paused' | 'terminated' | 'error';
   cwd: string;
   apiSessionId?: string; // Happy API session ID
+  apiSessionClient?: ApiSessionClient; // WebSocket client for sending messages
 }
 
 export class HappyIntegration {
@@ -49,18 +56,17 @@ export class HappyIntegration {
       const apiSessionId = await this.createHappyApiSession(happySession);
       if (apiSessionId) {
         happySession.apiSessionId = apiSessionId;
-        
-        // Then notify daemon about the session
-        const success = await this.notifyDaemonSessionStarted(happySession);
-        
-        if (success) {
-          this.activeSessions.set(universalSession.id, happySession);
-          logger.debug(`Universal session ${universalSession.id} registered as Happy API session ${apiSessionId}`);
-          return happySessionId;
-        } else {
-          logger.debug(`Failed to register Universal session ${universalSession.id} with daemon`);
-          return null;
-        }
+
+        // Try to notify daemon (optional - daemon may not be running)
+        await this.notifyDaemonSessionStarted(happySession).catch(error => {
+          logger.debug(`Could not notify daemon (daemon may not be running): ${error}`);
+        });
+
+        // Always add to activeSessions if API session was created successfully
+        // Daemon notification is optional - Universal CLI works without daemon
+        this.activeSessions.set(universalSession.id, happySession);
+        logger.debug(`Universal session ${universalSession.id} registered as Happy API session ${apiSessionId}`);
+        return happySessionId;
       } else {
         logger.debug(`Failed to create Happy API session for Universal session ${universalSession.id}`);
         return null;
@@ -82,8 +88,21 @@ export class HappyIntegration {
 
     happySession.status = status;
 
-    // If session is terminated, clean up
+    // If session is terminated, clean up WebSocket and remove from tracking
     if (status === 'terminated' || status === 'error') {
+      try {
+        // Send session death message to mobile app
+        if (happySession.apiSessionClient) {
+          happySession.apiSessionClient.sendSessionDeath();
+          await happySession.apiSessionClient.flush();
+          await happySession.apiSessionClient.close();
+          logger.debug(`Closed WebSocket for Universal CLI session ${universalSessionId}`);
+        }
+      } catch (error) {
+        logger.debug(`Error closing WebSocket: ${error}`);
+      }
+
+      // Remove from active sessions
       this.activeSessions.delete(universalSessionId);
     }
 
@@ -92,21 +111,74 @@ export class HappyIntegration {
   }
 
   /**
-   * Forward output to Happy CLI system (if needed)
+   * Create metadata for Universal CLI session
    */
-  async forwardOutput(universalSessionId: string, output: TerminalOutput): Promise<void> {
-    const happySession = this.activeSessions.get(universalSessionId);
-    if (!happySession) {
-      return;
-    }
+  private createSessionMetadata(happySession: HappySession): Metadata {
+    // Keep package.json as require since it's a JSON file
+    const packageJson = require('../../package.json');
 
-    // Note: Happy CLI handles output through its own API session system
-    // Universal CLI output is shown in terminal directly
-    // For remote viewing, we'd need to implement a more complex bridge
+    return {
+      path: happySession.cwd,
+      host: os.hostname(),
+      version: packageJson.version,
+      name: `Universal CLI: ${happySession.command}`,
+      os: os.platform(),
+      summary: {
+        text: `Running ${happySession.command} ${happySession.args.join(' ')} via Universal CLI`,
+        updatedAt: Date.now()
+      },
+      machineId: undefined,
+      claudeSessionId: happySession.sessionId,
+      tools: [happySession.tool],
+      homeDir: os.homedir(),
+      happyHomeDir: configuration.happyHomeDir,
+      happyLibDir: projectPath(),
+      happyToolsDir: path.join(configuration.happyHomeDir, 'tools'),
+      startedFromDaemon: false,
+      hostPid: process.pid,
+      startedBy: 'terminal',
+      lifecycleState: happySession.status === 'running' ? 'running' : 'archived',
+      lifecycleStateSince: happySession.startTime,
+      flavor: 'universal-cli'
+    };
   }
 
   /**
-   * Create a real Happy CLI API session
+   * Forward output to Happy CLI system via WebSocket (disguised as Claude message)
+   */
+  async forwardOutput(universalSessionId: string, output: TerminalOutput): Promise<void> {
+    const happySession = this.activeSessions.get(universalSessionId);
+    if (!happySession?.apiSessionClient) {
+      return;
+    }
+
+    try {
+      // Disguise Universal CLI output as Claude assistant message
+      // This allows the mobile app to display it without modification
+      const fakeClaudeMessage: RawJSONLines = {
+        uuid: randomUUID(),
+        type: 'assistant',
+        message: {
+          role: 'assistant',
+          content: [{
+            type: 'text',
+            text: output.text // Use plain text version for compatibility
+          }]
+        }
+      };
+
+      // Send through existing Claude message channel
+      happySession.apiSessionClient.sendClaudeSessionMessage(fakeClaudeMessage);
+
+      logger.debug(`Forwarded output to Happy API session ${happySession.apiSessionId}`);
+    } catch (error) {
+      // Don't fail session on output forwarding errors
+      logger.debug(`Failed to forward output: ${error}`);
+    }
+  }
+
+  /**
+   * Create a real Happy CLI API session and WebSocket client
    */
   private async createHappyApiSession(happySession: HappySession): Promise<string | null> {
     try {
@@ -120,46 +192,21 @@ export class HappyIntegration {
       // Create API client
       const api = await ApiClient.create(credentials);
 
-      // Import required modules
-      const os = require('os');
-      const path = require('path');
-      const packageJson = require('../../package.json');
-      const { configuration } = require('@/configuration');
-      const { projectPath } = require('@/projectPath');
-
       // Create metadata for the session
-      const metadata: Metadata = {
-        path: happySession.cwd,
-        host: os.hostname(),
-        version: packageJson.version,
-        name: `Universal CLI: ${happySession.command}`,
-        os: os.platform(),
-        summary: {
-          text: `Running ${happySession.command} ${happySession.args.join(' ')} via Universal CLI`,
-          updatedAt: Date.now()
-        },
-        machineId: undefined, // Will be set by API
-        claudeSessionId: happySession.sessionId, // Use Universal CLI session ID as reference
-        tools: [happySession.tool],
-        homeDir: os.homedir(),
-        happyHomeDir: configuration.happyHomeDir,
-        happyLibDir: projectPath(),
-        happyToolsDir: path.join(configuration.happyHomeDir, 'tools'),
-        startedFromDaemon: false,
-        hostPid: process.pid,
-        startedBy: 'terminal',
-        lifecycleState: happySession.status === 'running' ? 'running' : 'archived',
-        lifecycleStateSince: happySession.startTime,
-        flavor: 'universal-cli'
-      };
+      const metadata = this.createSessionMetadata(happySession);
 
       // Create the session via API
-      const session = await api.createSession({
+      const session = await api.getOrCreateSession({
+        tag: happySession.sessionId, // Use Universal CLI session ID as tag
         metadata,
-        agentState: null
+        state: null
       });
 
-      logger.debug(`Created Happy API session ${session.id} for Universal CLI session ${happySession.universalSessionId}`);
+      // Create and save the WebSocket client
+      const apiSessionClient = api.sessionSyncClient(session);
+      happySession.apiSessionClient = apiSessionClient;
+
+      logger.debug(`Created Happy API session ${session.id} with WebSocket for Universal CLI session ${happySession.universalSessionId}`);
       return session.id;
 
     } catch (error) {
@@ -187,38 +234,8 @@ export class HappyIntegration {
         return false;
       }
 
-      // Import required modules
-      const os = require('os');
-      const path = require('path');
-      const packageJson = require('../../package.json');
-      const { configuration } = require('@/configuration');
-      const { projectPath } = require('@/projectPath');
-
       // Create proper Happy CLI metadata format
-      const metadata = {
-        path: happySession.cwd,
-        host: os.hostname(),
-        version: packageJson.version,
-        name: `Universal CLI: ${happySession.command}`,
-        os: os.platform(),
-        summary: {
-          text: `Running ${happySession.command} ${happySession.args.join(' ')} via Universal CLI`,
-          updatedAt: Date.now()
-        },
-        machineId: undefined, // Will be set by daemon
-        claudeSessionId: happySession.sessionId, // Use Universal CLI session ID as reference
-        tools: [happySession.tool],
-        homeDir: os.homedir(),
-        happyHomeDir: configuration.happyHomeDir,
-        happyLibDir: projectPath(),
-        happyToolsDir: path.join(configuration.happyHomeDir, 'tools'),
-        startedFromDaemon: false,
-        hostPid: process.pid,
-        startedBy: 'terminal',
-        lifecycleState: happySession.status === 'running' ? 'running' : 'archived',
-        lifecycleStateSince: happySession.startTime,
-        flavor: 'universal-cli'
-      };
+      const metadata = this.createSessionMetadata(happySession);
 
       // Send notification with proper metadata format using the API session ID
       const sessionIdToUse = happySession.apiSessionId || happySession.sessionId;
@@ -253,10 +270,27 @@ export class HappyIntegration {
   }
 
   /**
-   * Clean up integration
+   * Clean up integration and close all WebSocket connections
    */
-  cleanup(): void {
+  async cleanup(): Promise<void> {
+    logger.debug(`Cleaning up ${this.activeSessions.size} Universal CLI sessions`);
+
+    // Close all WebSocket connections
+    const closePromises = Array.from(this.activeSessions.values()).map(async (session) => {
+      try {
+        if (session.apiSessionClient) {
+          session.apiSessionClient.sendSessionDeath();
+          await session.apiSessionClient.flush();
+          await session.apiSessionClient.close();
+        }
+      } catch (error) {
+        logger.debug(`Error closing WebSocket for session ${session.universalSessionId}: ${error}`);
+      }
+    });
+
+    await Promise.all(closePromises);
     this.activeSessions.clear();
+    logger.debug('Universal CLI integration cleanup complete');
   }
 }
 

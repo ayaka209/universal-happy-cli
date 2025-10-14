@@ -434,35 +434,27 @@ export async function startDaemon(): Promise<void> {
     // Create API client
     const api = await ApiClient.create(credentials);
 
-    // Try to register machine with server (optional - daemon works without this)
-    let apiMachine: any = null;
-    try {
-      // Get or create machine
-      const machine = await api.getOrCreateMachine({
-        machineId,
-        metadata: initialMachineMetadata,
-        daemonState: initialDaemonState
-      });
-      logger.debug(`[DAEMON RUN] Machine registered: ${machine.id}`);
+    // Register machine with server - this is required for daemon operation
+    const machine = await api.getOrCreateMachine({
+      machineId,
+      metadata: initialMachineMetadata,
+      daemonState: initialDaemonState
+    });
+    logger.debug(`[DAEMON RUN] Machine registered: ${machine.id}`);
 
-      // Create realtime machine session
-      apiMachine = api.machineSyncClient(machine);
+    // Create realtime machine session
+    const apiMachine = api.machineSyncClient(machine);
 
-      // Set RPC handlers
-      apiMachine.setRPCHandlers({
-        spawnSession,
-        stopSession,
-        requestShutdown: () => requestShutdown('happy-app')
-      });
+    // Set RPC handlers
+    apiMachine.setRPCHandlers({
+      spawnSession,
+      stopSession,
+      requestShutdown: () => requestShutdown('happy-app')
+    });
 
-      // Connect to server
-      apiMachine.connect();
-      logger.debug('[DAEMON RUN] Machine sync client connected to server');
-    } catch (error) {
-      logger.debug('[DAEMON RUN] Failed to register machine with server (daemon will run in local-only mode):', error);
-      logger.debug('[DAEMON RUN] This is expected if server does not support machine API yet');
-      // Continue without machine sync - daemon can still work locally
-    }
+    // Connect to server
+    apiMachine.connect();
+    logger.debug('[DAEMON RUN] Machine sync client connected to server');
 
     // Every 60 seconds:
     // 1. Prune stale sessions
@@ -563,27 +555,27 @@ export async function startDaemon(): Promise<void> {
         logger.debug('[DAEMON RUN] Health check interval cleared');
       }
 
-      // Update daemon state before shutting down (if machine sync is available)
-      if (apiMachine) {
-        try {
-          await apiMachine.updateDaemonState((state: DaemonState | null) => ({
-            ...state,
-            status: 'shutting-down',
-            shutdownRequestedAt: Date.now(),
-            shutdownSource: source
-          }));
+      // Update daemon state before shutting down
+      try {
+        await apiMachine.updateDaemonState((state: DaemonState | null) => ({
+          ...state,
+          status: 'shutting-down',
+          shutdownRequestedAt: Date.now(),
+          shutdownSource: source
+        }));
 
-          // Give time for metadata update to send
-          await new Promise(resolve => setTimeout(resolve, 100));
+        // Give time for metadata update to send
+        await new Promise(resolve => setTimeout(resolve, 100));
 
-          apiMachine.shutdown();
-          logger.debug('[DAEMON RUN] Machine sync client shut down');
-        } catch (error) {
-          logger.debug('[DAEMON RUN] Failed to update daemon state on server:', error);
-        }
+        apiMachine.shutdown();
+        logger.debug('[DAEMON RUN] Machine sync client shut down');
+      } catch (error) {
+        logger.debug('[DAEMON RUN] Failed to update daemon state on server:', error);
       }
 
-      await stopControlServer();
+      if (stopControlServer) {
+        await stopControlServer();
+      }
       await cleanupDaemonState();
       await stopCaffeinate();
       await releaseDaemonLock(daemonLockHandle);

@@ -25,10 +25,11 @@ class Configuration {
   public readonly currentCliVersion: string
 
   public readonly isExperimentalEnabled: boolean
+  public readonly disableProxy: boolean
 
   constructor() {
     // Server configuration - priority: parameter > environment > default
-    this.serverUrl = process.env.HAPPY_SERVER_URL || 'https://api.cluster-fluster.com'
+    this.serverUrl = process.env.HAPPY_SERVER_URL || 'https://api.happy-servers.com'
     this.webappUrl = process.env.HAPPY_WEBAPP_URL || 'https://app.happy.engineering'
 
     // Check if we're running as daemon based on process args
@@ -51,6 +52,9 @@ class Configuration {
     this.daemonLockFile = join(this.happyHomeDir, 'daemon.state.json.lock')
 
     this.isExperimentalEnabled = ['true', '1', 'yes'].includes(process.env.HAPPY_EXPERIMENTAL?.toLowerCase() || '');
+
+    // Proxy configuration - set HAPPY_DISABLE_PROXY=true to bypass local proxies
+    this.disableProxy = ['true', '1', 'yes'].includes(process.env.HAPPY_DISABLE_PROXY?.toLowerCase() || '');
 
     this.currentCliVersion = packageJson.version
 

@@ -136,7 +136,7 @@ export class ApiClient {
             'Content-Type': 'application/json'
           },
           timeout: 60000, // 1 minute timeout for very bad network connections
-          proxy: false // Disable proxy to avoid interference from local proxy servers
+          proxy: configuration.disableProxy ? false : undefined // Only disable proxy if configured
         }
       );
 

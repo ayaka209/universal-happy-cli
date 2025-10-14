@@ -226,3 +226,4 @@ When using --resume:
 2. Original session remains as historical record
 3. All context preserved but under new session identity
 4. Session ID in stream-json output will be the new one, not the resumed one
+- ../happy是本项目对应的手机端，仅供参考不能修改

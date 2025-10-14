@@ -412,6 +412,12 @@ export class SessionManager extends EventEmitter<SessionEvents> {
     // Emit output event
     this.emit('output', sessionId, output);
 
+    // Forward to Happy CLI integration for mobile app viewing
+    happyIntegration.forwardOutput(sessionId, output).catch(error => {
+      // Don't fail output processing if forwarding fails
+      console.debug(`Failed to forward output to Happy integration: ${error}`);
+    });
+
     // Broadcast to remote clients
     this.broadcastToRemote(sessionId, {
       type: 'output',
@@ -604,6 +610,9 @@ export class SessionManager extends EventEmitter<SessionEvents> {
 
     // Kill all processes
     await this.processManager.killAll();
+
+    // Clean up Happy CLI integration (close all WebSocket connections)
+    await happyIntegration.cleanup();
 
     console.info('Session manager shutdown complete');
   }
