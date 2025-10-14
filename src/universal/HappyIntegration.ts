@@ -17,6 +17,7 @@ import { projectPath } from '@/projectPath';
 import type { Session, TerminalOutput } from './types.js';
 import type { Metadata } from '@/api/types';
 import type { RawJSONLines } from '@/claude/types';
+import packageJson from '../../package.json';
 
 export interface HappySession {
   sessionId: string;
@@ -114,9 +115,6 @@ export class HappyIntegration {
    * Create metadata for Universal CLI session
    */
   private createSessionMetadata(happySession: HappySession): Metadata {
-    // Keep package.json as require since it's a JSON file
-    const packageJson = require('../../package.json');
-
     return {
       path: happySession.cwd,
       host: os.hostname(),
@@ -206,7 +204,16 @@ export class HappyIntegration {
       const apiSessionClient = api.sessionSyncClient(session);
       happySession.apiSessionClient = apiSessionClient;
 
-      logger.debug(`Created Happy API session ${session.id} with WebSocket for Universal CLI session ${happySession.universalSessionId}`);
+      // Wait for WebSocket connection to be established before returning
+      // This ensures messages sent immediately after session creation won't be lost
+      try {
+        await apiSessionClient.waitForConnection(5000);
+        logger.debug(`Created Happy API session ${session.id} with WebSocket connected for Universal CLI session ${happySession.universalSessionId}`);
+      } catch (error) {
+        logger.debug(`WebSocket connection failed for Universal CLI session ${happySession.universalSessionId}: ${error}`);
+        // Continue anyway - Socket.IO will buffer messages and reconnect automatically
+      }
+
       return session.id;
 
     } catch (error) {

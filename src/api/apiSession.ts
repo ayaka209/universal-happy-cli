@@ -160,6 +160,44 @@ export class ApiSessionClient extends EventEmitter {
     }
 
     /**
+     * Wait for WebSocket connection to be established
+     * @param timeout - Timeout in milliseconds (default: 5000)
+     * @returns Promise that resolves when connected or rejects on timeout/error
+     */
+    async waitForConnection(timeout = 5000): Promise<void> {
+        // Already connected
+        if (this.socket.connected) {
+            logger.debug('[API SESSION] WebSocket already connected');
+            return Promise.resolve();
+        }
+
+        return new Promise((resolve, reject) => {
+            const timeoutId = setTimeout(() => {
+                this.socket.off('connect', onConnect);
+                this.socket.off('connect_error', onError);
+                reject(new Error(`WebSocket connection timeout after ${timeout}ms`));
+            }, timeout);
+
+            const onConnect = () => {
+                clearTimeout(timeoutId);
+                this.socket.off('connect_error', onError);
+                logger.debug('[API SESSION] WebSocket connected successfully (waited)');
+                resolve();
+            };
+
+            const onError = (error: Error) => {
+                clearTimeout(timeoutId);
+                this.socket.off('connect', onConnect);
+                logger.debug('[API SESSION] WebSocket connection error while waiting:', error);
+                reject(error);
+            };
+
+            this.socket.once('connect', onConnect);
+            this.socket.once('connect_error', onError);
+        });
+    }
+
+    /**
      * Send message to session
      * @param body - Message body (can be MessageContent or raw content for agent messages)
      */
