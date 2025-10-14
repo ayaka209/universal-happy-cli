@@ -120,9 +120,13 @@ export async function startDaemon(): Promise<void> {
   // 1. Not have a stale daemon state
   // 2. Should not have another daemon process running
 
+  // Track resources that need cleanup on failure
+  let stopControlServer: (() => Promise<void>) | undefined;
+  let caffeinateStarted = false;
+
   try {
     // Start caffeinate
-    const caffeinateStarted = startCaffeinate();
+    caffeinateStarted = startCaffeinate();
     if (caffeinateStarted) {
       logger.debug('[DAEMON RUN] Sleep prevention enabled');
     }
@@ -398,13 +402,15 @@ export async function startDaemon(): Promise<void> {
     };
 
     // Start control server
-    const { port: controlPort, stop: stopControlServer } = await startDaemonControlServer({
+    const controlServerResult = await startDaemonControlServer({
       getChildren: getCurrentChildren,
       stopSession,
       spawnSession,
       requestShutdown: () => requestShutdown('happy-cli'),
       onHappySessionWebhook
     });
+    const controlPort = controlServerResult.port;
+    stopControlServer = controlServerResult.stop;
 
     // Write initial daemon state (no lock needed for state file)
     const fileState: DaemonLocallyPersistedState = {
@@ -428,26 +434,35 @@ export async function startDaemon(): Promise<void> {
     // Create API client
     const api = await ApiClient.create(credentials);
 
-    // Get or create machine
-    const machine = await api.getOrCreateMachine({
-      machineId,
-      metadata: initialMachineMetadata,
-      daemonState: initialDaemonState
-    });
-    logger.debug(`[DAEMON RUN] Machine registered: ${machine.id}`);
+    // Try to register machine with server (optional - daemon works without this)
+    let apiMachine: any = null;
+    try {
+      // Get or create machine
+      const machine = await api.getOrCreateMachine({
+        machineId,
+        metadata: initialMachineMetadata,
+        daemonState: initialDaemonState
+      });
+      logger.debug(`[DAEMON RUN] Machine registered: ${machine.id}`);
 
-    // Create realtime machine session
-    const apiMachine = api.machineSyncClient(machine);
+      // Create realtime machine session
+      apiMachine = api.machineSyncClient(machine);
 
-    // Set RPC handlers
-    apiMachine.setRPCHandlers({
-      spawnSession,
-      stopSession,
-      requestShutdown: () => requestShutdown('happy-app')
-    });
+      // Set RPC handlers
+      apiMachine.setRPCHandlers({
+        spawnSession,
+        stopSession,
+        requestShutdown: () => requestShutdown('happy-app')
+      });
 
-    // Connect to server
-    apiMachine.connect();
+      // Connect to server
+      apiMachine.connect();
+      logger.debug('[DAEMON RUN] Machine sync client connected to server');
+    } catch (error) {
+      logger.debug('[DAEMON RUN] Failed to register machine with server (daemon will run in local-only mode):', error);
+      logger.debug('[DAEMON RUN] This is expected if server does not support machine API yet');
+      // Continue without machine sync - daemon can still work locally
+    }
 
     // Every 60 seconds:
     // 1. Prune stale sessions
@@ -548,18 +563,26 @@ export async function startDaemon(): Promise<void> {
         logger.debug('[DAEMON RUN] Health check interval cleared');
       }
 
-      // Update daemon state before shutting down
-      await apiMachine.updateDaemonState((state: DaemonState | null) => ({
-        ...state,
-        status: 'shutting-down',
-        shutdownRequestedAt: Date.now(),
-        shutdownSource: source
-      }));
+      // Update daemon state before shutting down (if machine sync is available)
+      if (apiMachine) {
+        try {
+          await apiMachine.updateDaemonState((state: DaemonState | null) => ({
+            ...state,
+            status: 'shutting-down',
+            shutdownRequestedAt: Date.now(),
+            shutdownSource: source
+          }));
 
-      // Give time for metadata update to send
-      await new Promise(resolve => setTimeout(resolve, 100));
+          // Give time for metadata update to send
+          await new Promise(resolve => setTimeout(resolve, 100));
 
-      apiMachine.shutdown();
+          apiMachine.shutdown();
+          logger.debug('[DAEMON RUN] Machine sync client shut down');
+        } catch (error) {
+          logger.debug('[DAEMON RUN] Failed to update daemon state on server:', error);
+        }
+      }
+
       await stopControlServer();
       await cleanupDaemonState();
       await stopCaffeinate();
@@ -576,6 +599,47 @@ export async function startDaemon(): Promise<void> {
     await cleanupAndShutdown(shutdownRequest.source, shutdownRequest.errorMessage);
   } catch (error) {
     logger.debug('[DAEMON RUN][FATAL] Failed somewhere unexpectedly - exiting with code 1', error);
+
+    // Cleanup resources before exiting
+    logger.debug('[DAEMON RUN] Performing emergency cleanup before exit...');
+
+    // Stop control server if it was started
+    if (stopControlServer) {
+      try {
+        await stopControlServer();
+        logger.debug('[DAEMON RUN] Control server stopped');
+      } catch (cleanupError) {
+        logger.debug('[DAEMON RUN] Failed to stop control server:', cleanupError);
+      }
+    }
+
+    // Stop caffeinate if it was started
+    if (caffeinateStarted) {
+      try {
+        await stopCaffeinate();
+        logger.debug('[DAEMON RUN] Caffeinate stopped');
+      } catch (cleanupError) {
+        logger.debug('[DAEMON RUN] Failed to stop caffeinate:', cleanupError);
+      }
+    }
+
+    // Clean up daemon state file
+    try {
+      await cleanupDaemonState();
+      logger.debug('[DAEMON RUN] Daemon state cleaned up');
+    } catch (cleanupError) {
+      logger.debug('[DAEMON RUN] Failed to cleanup daemon state:', cleanupError);
+    }
+
+    // Release daemon lock
+    try {
+      await releaseDaemonLock(daemonLockHandle);
+      logger.debug('[DAEMON RUN] Daemon lock released');
+    } catch (cleanupError) {
+      logger.debug('[DAEMON RUN] Failed to release daemon lock:', cleanupError);
+    }
+
+    logger.debug('[DAEMON RUN] Emergency cleanup completed, exiting with code 1');
     process.exit(1);
   }
 }

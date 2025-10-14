@@ -85,7 +85,10 @@ export async function spawnDaemonSession(directory: string, sessionId?: string):
 }
 
 export async function stopDaemonHttp(): Promise<void> {
-  await daemonPost('/stop');
+  const result = await daemonPost('/stop');
+  if (result.error) {
+    throw new Error(result.error);
+  }
 }
 
 /**
@@ -204,24 +207,56 @@ export async function stopDaemon() {
     logger.debug(`Stopping daemon with PID ${state.pid}`);
 
     // Try HTTP graceful stop
+    let stoppedGracefully = false;
     try {
       await stopDaemonHttp();
 
       // Wait for daemon to die
       await waitForProcessDeath(state.pid, 2000);
       logger.debug('Daemon stopped gracefully via HTTP');
+      stoppedGracefully = true;
       return;
     } catch (error) {
-      logger.debug('HTTP stop failed, will force kill', error);
+      logger.debug('HTTP stop failed, will try force kill', error);
     }
 
-    // Force kill
+    // Force kill if HTTP failed
+    let processKilled = false;
     try {
       process.kill(state.pid, 'SIGKILL');
       logger.debug('Force killed daemon');
+      processKilled = true;
+
+      // Wait a bit for process to die
+      await new Promise(resolve => setTimeout(resolve, 500));
     } catch (error) {
-      logger.debug('Daemon already dead');
+      logger.debug('Daemon process already dead or not found');
     }
+
+    // Cleanup residual files regardless of whether process was killed
+    // This handles cases where:
+    // 1. Process was force killed and couldn't cleanup itself
+    // 2. Process was already dead but left residual files
+    logger.debug('Cleaning up daemon residual files...');
+
+    // Clean up daemon state file
+    try {
+      await cleanupDaemonState();
+      logger.debug('Daemon state file cleaned up');
+    } catch (error) {
+      logger.debug('Failed to cleanup daemon state:', error);
+    }
+
+    // Clean up lock file
+    try {
+      const fs = await import('fs/promises');
+      await fs.unlink(configuration.daemonLockFile);
+      logger.debug('Daemon lock file cleaned up');
+    } catch (error) {
+      logger.debug('Failed to cleanup daemon lock file (may not exist):', error);
+    }
+
+    logger.debug('Daemon cleanup completed');
   } catch (error) {
     logger.debug('Error stopping daemon', error);
   }
